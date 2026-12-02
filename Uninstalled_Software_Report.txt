@@ -1,0 +1,79 @@
+# Set report destination path
+$ReportPath = "$([Environment]::GetFolderPath('Desktop'))\Uninstalled_Software_Report.csv"
+$Report = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+Write-Host "Extracting uninstalled software trace records..." -ForegroundColor Cyan
+
+# 1. Query Reliability Monitor Records (Covers both MSI and non-MSI uninstalls)
+try {
+    $ReliabilityEvents = Get-CimInstance -ClassName Win32_ReliabilityRecords -ErrorAction Stop |
+        Where-Object { 
+            $_.SourceName -and 
+            ($_.Message -match "uninstall|removed|reconfiguration" -or $_.EventIdentifier -in @(1034, 11724))
+        }
+
+    foreach ($entry in $ReliabilityEvents) {
+        $AppName = $entry.ProductName
+        if (-not $AppName) {
+            if ($entry.Message -match "(?:Product:|Application:)\s*(.*?)(?:\s*--|\s*\()|(?:Removal completed for\s*)(.*)") {
+                $AppName = ($matches[1], $matches[2] -ne $null)[0].Trim()
+            } else {
+                $AppName = $entry.SourceName
+            }
+        }
+
+        $Report.Add([PSCustomObject]@{
+            "Timestamp"        = [System.Management.ManagementDateTimeConverter]::ToDateTime($entry.TimeGenerated)
+            "ApplicationName"  = $AppName
+            "EventType"        = "Uninstallation / Reconfiguration"
+            "LogSource"        = "Windows Reliability Monitor"
+            "LoggedDetails"    = $entry.Message.Trim()
+        })
+    }
+} catch {
+    Write-Warning "Could not retrieve Reliability records: $_"
+}
+
+# 2. Query Windows Event Log for MsiInstaller events (Event IDs 1034 & 11724)
+try {
+    $MsiFilter = @{
+        LogName      = 'Application'
+        ProviderName = 'MsiInstaller'
+        Id           = @(1034, 11724)
+    }
+
+    $MsiLogs = Get-WinEvent -FilterHashtable $MsiFilter -ErrorAction SilentlyContinue
+
+    foreach ($log in $MsiLogs) {
+        $AppName = "Unknown Product"
+        if ($log.Message -match "Product:\s*(.*?)\s*--\s*Removal completed") {
+            $AppName = $matches[1].Trim()
+        } elseif ($log.Properties.Count -gt 0) {
+            $AppName = $log.Properties[0].Value
+        }
+
+        $Report.Add([PSCustomObject]@{
+            "Timestamp"        = $log.TimeCreated
+            "ApplicationName"  = $AppName
+            "EventType"        = "MSI Product Removal"
+            "LogSource"        = "Application Event Log"
+            "LoggedDetails"    = $log.Message.Replace("`r`n", " ").Trim()
+        })
+    }
+} catch {
+    Write-Warning "Could not retrieve MSI logs: $_"
+}
+
+# 3. Consolidate, Deduplicate, and Export
+if ($Report.Count -gt 0) {
+    $FinalData = $Report | 
+        Sort-Object Timestamp -Descending | 
+        Group-Object { "$($_.ApplicationName)_$($_.Timestamp.ToString('yyyyMMddHHmm'))" } | 
+        ForEach-Object { $_.Group[0] }
+
+    $FinalData | Export-Csv -Path $ReportPath -NoTypeInformation -Encoding UTF8
+    Write-Host "`nTrace report successfully created at: $ReportPath" -ForegroundColor Green
+    Write-Host "Total entries found: $($FinalData.Count)" -ForegroundColor Green
+} else {
+    Write-Host "`nNo uninstallation records found in the system log retention window." -ForegroundColor Yellow
+}
