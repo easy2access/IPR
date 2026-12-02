@@ -1,0 +1,158 @@
+How can I automatically fetch all active Windows computers from Active Directory into this script?
+
+To automatically query active Windows computers from Active Directory (AD), use the Get-ADComputer cmdlet from the ActiveDirectory PowerShell module (included with RSAT).
+
+To avoid running commands against stale or offline objects, filter for:
+
+Enabled computer accounts (Enabled -eq $true).
+
+Windows OS only (OperatingSystem -like '*Windows*').
+
+Recently active endpoints (e.g., logged on within the last 30 or 60 days using LastLogonDate).
+
+Online ping verification (ensures unreachable systems don't hang the script with timeouts).
+
+INTEGRATED ACTIVE DIRECTORY AUDIT SCRIPT
+RUN THIS FROM A DOMAIN CONTROLLER OR A DOMAIN-JOINED MANAGEMENT MACHINE RUNNING AS A DOMAIN ADMIN (OR AN ACCOUNT WITH REMOTE ADMINISTRATIVE PRIVILEGES)
+
+# Prerequisites Check
+if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+    Write-Error "The ActiveDirectory module is not installed. Please install RSAT: Active Directory Domain Services Tools."
+    return
+}
+Import-Module ActiveDirectory
+
+$LocalExportPath = "$([Environment]::GetFolderPath('Desktop'))\AD_UninstallerTraces_Report.csv"
+
+# -------------------------------------------------------------------------
+# 1. Fetch Active Windows Computers from AD (Active in last 45 days)
+# -------------------------------------------------------------------------
+$CutoffDate = (Get-Date).AddDays(-45)
+Write-Host "Querying Active Directory for active Windows systems..." -ForegroundColor Cyan
+
+$ADComputers = Get-ADComputer -Filter {
+    Enabled -eq $true -and 
+    OperatingSystem -like "*Windows*" -and 
+    LastLogonDate -ge $CutoffDate
+} -Properties DNSHostName, OperatingSystem, LastLogonDate
+
+if (-not $ADComputers) {
+    Write-Warning "No active computers found matching the criteria."
+    return
+}
+
+Write-Host "Found $($ADComputers.Count) active AD computer objects." -ForegroundColor Green
+
+# -------------------------------------------------------------------------
+# 2. Ping Check to Filter Currently Online Systems
+# -------------------------------------------------------------------------
+Write-Host "Verifying which endpoints are reachable on the network..." -ForegroundColor Cyan
+$OnlineComputers = [System.Collections.Generic.List[string]]::new()
+
+foreach ($pc in $ADComputers) {
+    $Target = if ($pc.DNSHostName) { $pc.DNSHostName } else { $pc.Name }
+    if (Test-Connection -ComputerName $Target -Count 1 -Quiet -BufferSize 16) {
+        $OnlineComputers.Add($Target)
+    } else {
+        Write-Host "[-] $Target is offline or ICMP blocked. Skipping." -ForegroundColor DarkGray
+    }
+}
+
+if ($OnlineComputers.Count -eq 0) {
+    Write-Warning "No target computers responded to network ping."
+    return
+}
+
+Write-Host "Proceeding with $($OnlineComputers.Count) online endpoint(s)..." -ForegroundColor Green
+
+# -------------------------------------------------------------------------
+# 3. Remote Execution Across Online Endpoints
+# -------------------------------------------------------------------------
+$RemoteResults = Invoke-Command -ComputerName $OnlineComputers -ThrottleLimit 15 -ErrorAction SilentlyContinue -ScriptBlock {
+    $HostName = $env:COMPUTERNAME
+    $FoundTraces = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+    # Query Reliability Records
+    try {
+        $RelRecords = Get-CimInstance -ClassName Win32_ReliabilityRecords -ErrorAction Stop |
+            Where-Object { 
+                $_.SourceName -and 
+                ($_.Message -match "uninstall|removed|reconfiguration" -or $_.EventIdentifier -in @(1034, 11724))
+            }
+
+        foreach ($rec in $RelRecords) {
+            $AppName = $rec.ProductName
+            if (-not $AppName) {
+                if ($rec.Message -match "(?:Product:|Application:)\s*(.*?)(?:\s*--|\s*\()|(?:Removal completed for\s*)(.*)") {
+                    $AppName = ($matches[1], $matches[2] -ne $null)[0].Trim()
+                } else {
+                    $AppName = $rec.SourceName
+                }
+            }
+
+            $FoundTraces.Add([PSCustomObject]@{
+                ComputerName   = $HostName
+                Timestamp      = [System.Management.ManagementDateTimeConverter]::ToDateTime($rec.TimeGenerated)
+                AppNameOrTrace = $AppName
+                TraceType      = "Reliability Record"
+                Details        = $rec.Message.Trim()
+            })
+        }
+    } catch {}
+
+    # Query MSI Event Log (IDs 1034 & 11724)
+    try {
+        $Events = Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MsiInstaller'; Id=@(1034, 11724)} -ErrorAction SilentlyContinue
+        foreach ($evt in $Events) {
+            $AppName = "Unknown Application"
+            if ($evt.Message -match "Product:\s*(.*?)\s*--\s*Removal completed") {
+                $AppName = $matches[1].Trim()
+            } elseif ($evt.Properties.Count -gt 0) {
+                $AppName = $evt.Properties[0].Value
+            }
+
+            $FoundTraces.Add([PSCustomObject]@{
+                ComputerName   = $HostName
+                Timestamp      = $evt.TimeCreated
+                AppNameOrTrace = $AppName
+                TraceType      = "MSI Event Log"
+                Details        = $evt.Message.Replace("`r`n", " ").Trim()
+            })
+        }
+    } catch {}
+
+    # Query Prefetch uninstaller executions
+    $PrefetchPath = "$env:SystemRoot\Prefetch"
+    if (Test-Path $PrefetchPath) {
+        $PfFiles = Get-ChildItem -Path $PrefetchPath -Include @('*UNINS*.pf', '*UNINSTALL*.pf') -Recurse -ErrorAction SilentlyContinue
+        foreach ($pf in $PfFiles) {
+            $FoundTraces.Add([PSCustomObject]@{
+                ComputerName   = $HostName
+                Timestamp      = $pf.LastWriteTime
+                AppNameOrTrace = $pf.Name
+                TraceType      = "Prefetch Execution Trace"
+                Details        = "Executed binary trace: $($pf.FullName)"
+            })
+        }
+    }
+
+    return $FoundTraces
+}
+
+# -------------------------------------------------------------------------
+# 4. Export Consolidated Findings
+# -------------------------------------------------------------------------
+if ($RemoteResults.Count -gt 0) {
+    $RemoteResults | 
+        Select-Object ComputerName, Timestamp, AppNameOrTrace, TraceType, Details | 
+        Sort-Object Timestamp -Descending | 
+        Export-Csv -Path $LocalExportPath -NoTypeInformation -Encoding UTF8
+
+    Write-Host "`nTrace audit complete! Full report saved to: $LocalExportPath" -ForegroundColor Green
+    Write-Host "Total entries recorded: $($RemoteResults.Count)" -ForegroundColor Green
+} else {
+    Write-Host "`nNo uninstallation traces were retrieved from the responding machines." -ForegroundColor Yellow
+}
+
+
+Verification: Check your Desktop for AD_UninstallerTraces_Report.csv. Open it to verify that records from various domain hostnames are aggregated together in chronological order.
