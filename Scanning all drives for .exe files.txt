@@ -1,0 +1,27 @@
+# 1. Ensure the export directory exists
+$exportDir = "C:\Temp"
+if (-not (Test-Path $exportDir)) {
+    New-Item -ItemType Directory -Path $exportDir -Force | Out-Null
+}
+
+Write-Host "Scanning all drives for .exe files (this may take a few minutes)..." -ForegroundColor Cyan
+
+# 2. Find all local fixed drives and search recursively
+$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null }
+
+$results = foreach ($drive in $drives) {
+    Write-Host "Searching drive $($drive.Root)..." -ForegroundColor Yellow
+    Get-ChildItem -Path $drive.Root -Filter *.exe -Recurse -Force -ErrorAction SilentlyContinue |
+        Select-Object @{N='ComputerName'; E={$env:COMPUTERNAME}},
+                      @{N='Drive';        E={$drive.Name}},
+                      @{N='FileName';     E={$_.Name}},
+                      @{N='FilePath';     E={$_.FullName}},
+                      @{N='SizeMB';       E={[math]::Round($_.Length / 1MB, 2)}},
+                      @{N='LastModified'; E={$_.LastWriteTime}}
+}
+
+# 3. Export to CSV
+$csvPath = "$exportDir\All_Exe_Files.csv"
+$results | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+
+Write-Host "Scan completed! Results saved to: $csvPath" -ForegroundColor Green
